@@ -1,0 +1,720 @@
+package com.isatvhd.box;
+
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public final class HlsQueue {
+
+    public interface Listener {
+        void ready(String localUrl);
+        void message(String message);
+    }
+
+    private static final int CONNECT_TIMEOUT = 15000;
+    private static final int READ_TIMEOUT = 30000;
+
+    private final String originalUrl;
+    private final File directory;
+    private final Listener listener;
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Map<Long, File> downloaded = new ConcurrentHashMap<>();
+    private final Map<Long, Segment> completed = new ConcurrentHashMap<>();
+
+    private volatile ServerSocket serverSocket;
+    private volatile Thread worker;
+    private volatile long nextSequence = -1;
+    private volatile long mediaSequence = 0;
+    private volatile boolean ended = false;
+    private volatile String localUrl;
+
+    private ExecutorService serverThreads;
+
+    private static final class Segment {
+        final long sequence;
+        final String url;
+        final double duration;
+
+        Segment(long sequence, String url, double duration) {
+            this.sequence = sequence;
+            this.url = url;
+            this.duration = duration;
+        }
+    }
+
+    private static final class Response {
+        final String finalUrl;
+        final byte[] body;
+        final String contentType;
+
+        Response(String finalUrl, byte[] body, String contentType) {
+            this.finalUrl = finalUrl;
+            this.body = body;
+            this.contentType = contentType;
+        }
+    }
+
+    private static final class Playlist {
+        final String finalUrl;
+        final long mediaSequence;
+        final List<Segment> segments;
+        final boolean endList;
+
+        Playlist(String finalUrl, long mediaSequence,
+                 List<Segment> segments, boolean endList) {
+            this.finalUrl = finalUrl;
+            this.mediaSequence = mediaSequence;
+            this.segments = segments;
+            this.endList = endList;
+        }
+    }
+
+    public HlsQueue(String url, File dir, Listener l) {
+        this.originalUrl = url;
+        this.directory = dir;
+        this.listener = l;
+    }
+
+    public void start() {
+        if (!running.compareAndSet(false, true)) return;
+
+        directory.mkdirs();
+
+        cleanOldQueueFiles();
+
+        try {
+            startLocalServer();
+        } catch (Exception e) {
+            running.set(false);
+            message("Yerel sunucu başlatılamadı: " + e.getMessage());
+            return;
+        }
+
+        worker = new Thread(this::runQueue, "HLS-Queue");
+        worker.start();
+    }
+
+    private void runQueue() {
+        message("HLS Queue başladı.");
+
+        while (running.get()) {
+            try {
+                /*
+                 * HER SEGMENTTE ORİJİNAL URL'DEN BAŞLA.
+                 * Önceki segmentin yönlendirilmiş URL'si kullanılmaz.
+                 */
+                Playlist playlist = fetchOriginalPlaylist();
+
+                if (playlist == null) {
+                    message("Manifest alınamadı, yeniden deneniyor.");
+                    sleep(700);
+                    continue;
+                }
+
+                mediaSequence = playlist.mediaSequence;
+                ended = playlist.endList;
+
+                if (playlist.segments.isEmpty()) {
+                    if (playlist.endList) break;
+                    sleep(500);
+                    continue;
+                }
+
+                if (nextSequence < 0) {
+                    nextSequence = playlist.mediaSequence;
+                }
+
+                Segment selected = findSequence(
+                        playlist.segments, nextSequence
+                );
+
+                /*
+                 * Canlı manifest ilerlemişse artık mevcut ilk
+                 * segmentten devam et.
+                 */
+                if (selected == null) {
+                    long first = playlist.segments.get(0).sequence;
+                    long last = playlist.segments.get(
+                            playlist.segments.size() - 1
+                    ).sequence;
+
+                    if (nextSequence < first) {
+                        nextSequence = first;
+                        continue;
+                    }
+
+                    if (nextSequence > last) {
+                        if (playlist.endList) break;
+                        sleep(500);
+                        continue;
+                    }
+
+                    sleep(300);
+                    continue;
+                }
+
+                /*
+                 * Segmentin kendi gerçek URL'sinden indir.
+                 * Bu URL manifestin son yönlendirilmiş adresine
+                 * göre çözülmüştür.
+                 */
+                File segmentFile = downloadSegment(selected);
+
+                if (segmentFile == null) {
+                    message("TS indirilemedi: " + selected.sequence);
+                    sleep(500);
+                    continue;
+                }
+
+                downloaded.put(selected.sequence, segmentFile);
+                completed.put(selected.sequence, selected);
+
+                writeLocalManifest();
+
+                message("TS indirildi: " + selected.sequence);
+
+                /*
+                 * 2 saniye bekleme YOK.
+                 * İlk segment tamamen indikten sonra doğrudan hazır.
+                 */
+                if (localUrl != null && completed.size() == 1) {
+                    listener.ready(localUrl);
+                }
+
+                nextSequence = selected.sequence + 1;
+
+                if (playlist.endList &&
+                        nextSequence > playlist.segments.get(
+                                playlist.segments.size() - 1
+                        ).sequence) {
+                    writeLocalManifest();
+                    message("VOD yayını tamamlandı.");
+                    break;
+                }
+
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                message("Queue hatası: " + e.getMessage());
+                sleep(700);
+            }
+        }
+
+        message("HLS Queue durdu.");
+    }
+
+    private Playlist fetchOriginalPlaylist() throws Exception {
+        Response response = request(originalUrl);
+
+        String text = new String(
+                response.body, StandardCharsets.UTF_8
+        ).trim();
+
+        /*
+         * İlk URL doğrudan TS ise tek segment olarak sun.
+         */
+        if (!text.startsWith("#EXTM3U")) {
+            String type = response.contentType == null
+                    ? "" : response.contentType.toLowerCase();
+
+            if (type.contains("mpegurl") ||
+                    originalUrl.toLowerCase().contains(".m3u8")) {
+                throw new IOException("Geçersiz HLS manifesti");
+            }
+
+            return new Playlist(
+                    response.finalUrl,
+                    0,
+                    Collections.singletonList(
+                            new Segment(0, response.finalUrl, 1.0)
+                    ),
+                    true
+            );
+        }
+
+        /*
+         * Master playlist ise ilk varyantı seç.
+         * Varyant URL'si de kendi gerçek adresinden çözülür.
+         */
+        String mediaUrl = resolveMediaPlaylist(
+                response.finalUrl, text, 0
+        );
+
+        if (!mediaUrl.equals(response.finalUrl)) {
+            Response mediaResponse = request(mediaUrl);
+            text = new String(
+                    mediaResponse.body, StandardCharsets.UTF_8
+            ).trim();
+
+            if (!text.startsWith("#EXTM3U")) {
+                throw new IOException("Alt manifest geçersiz");
+            }
+
+            return parseMediaPlaylist(
+                    mediaResponse.finalUrl, text
+            );
+        }
+
+        return parseMediaPlaylist(response.finalUrl, text);
+    }
+
+    private String resolveMediaPlaylist(
+            String baseUrl, String text, int depth
+    ) throws Exception {
+
+        if (depth > 5) {
+            throw new IOException("Master playlist yönlendirme derinliği");
+        }
+
+        String[] lines = text.split("\\r?\\n");
+        boolean variantNext = false;
+
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                variantNext = true;
+                continue;
+            }
+
+            if (variantNext && !line.startsWith("#")) {
+                String variant = new URL(
+                        new URL(baseUrl), line
+                ).toString();
+
+                Response r = request(variant);
+                String body = new String(
+                        r.body, StandardCharsets.UTF_8
+                ).trim();
+
+                if (!body.startsWith("#EXTM3U")) {
+                    throw new IOException("Varyant manifest değil");
+                }
+
+                return resolveMediaPlaylist(
+                        r.finalUrl, body, depth + 1
+                );
+            }
+        }
+
+        return baseUrl;
+    }
+
+    private Playlist parseMediaPlaylist(
+            String finalManifestUrl, String text
+    ) throws Exception {
+
+        String[] lines = text.split("\\r?\\n");
+
+        long sequence = 0;
+        double duration = 1.0;
+        boolean endList = false;
+        boolean sequenceFound = false;
+
+        List<Segment> segments = new ArrayList<>();
+
+        for (String raw : lines) {
+            String line = raw.trim();
+
+            if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+                sequence = Long.parseLong(
+                        line.substring(
+                                "#EXT-X-MEDIA-SEQUENCE:".length()
+                        ).trim()
+                );
+                sequenceFound = true;
+                continue;
+            }
+
+            if (line.equals("#EXT-X-ENDLIST")) {
+                endList = true;
+                continue;
+            }
+
+            if (line.startsWith("#EXTINF:")) {
+                String value = line.substring(8);
+                int comma = value.indexOf(',');
+                if (comma >= 0) value = value.substring(0, comma);
+
+                try {
+                    duration = Double.parseDouble(value);
+                } catch (Exception ignored) {
+                    duration = 1.0;
+                }
+                continue;
+            }
+
+            if (line.isEmpty() || line.startsWith("#")) continue;
+
+            String segmentUrl = new URL(
+                    new URL(finalManifestUrl), line
+            ).toString();
+
+            segments.add(new Segment(
+                    sequence++, segmentUrl, duration
+            ));
+
+            duration = 1.0;
+        }
+
+        return new Playlist(
+                finalManifestUrl,
+                sequenceFound
+                        ? Long.parseLong(
+                            getMediaSequence(text)
+                        )
+                        : (segments.isEmpty()
+                            ? 0
+                            : segments.get(0).sequence),
+                segments,
+                endList
+        );
+    }
+
+    private String getMediaSequence(String text) {
+        for (String line : text.split("\\r?\\n")) {
+            String s = line.trim();
+            if (s.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+                return s.substring(
+                        "#EXT-X-MEDIA-SEQUENCE:".length()
+                ).trim();
+            }
+        }
+        return "0";
+    }
+
+    private Segment findSequence(
+            List<Segment> segments, long sequence
+    ) {
+        for (Segment segment : segments) {
+            if (segment.sequence == sequence) return segment;
+        }
+        return null;
+    }
+
+    private File downloadSegment(Segment segment) throws Exception {
+        /*
+         * Segment URL'si manifestten alınır.
+         * HTTP yönlendirmesi yine takip edilir.
+         */
+        Response response = request(segment.url);
+
+        if (response.body.length == 0) {
+            throw new IOException("Boş TS verisi");
+        }
+
+        File output = new File(
+                directory, "seg_" + segment.sequence + ".ts"
+        );
+
+        File temp = new File(
+                directory, "seg_" + segment.sequence + ".part"
+        );
+
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(response.body);
+            out.flush();
+            out.getFD().sync();
+        }
+
+        if (output.exists()) output.delete();
+
+        if (!temp.renameTo(output)) {
+            copyFile(temp, output);
+            temp.delete();
+        }
+
+        return output;
+    }
+
+    private Response request(String address) throws Exception {
+        URL url = new URL(address);
+        HttpURLConnection connection =
+                (HttpURLConnection) url.openConnection();
+
+        connection.setInstanceFollowRedirects(true);
+        connection.setConnectTimeout(CONNECT_TIMEOUT);
+        connection.setReadTimeout(READ_TIMEOUT);
+        connection.setRequestMethod("GET");
+        connection.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+        );
+        connection.setRequestProperty("Accept", "*/*");
+        connection.setRequestProperty("Connection", "close");
+
+        int status = connection.getResponseCode();
+
+        if (status < 200 || status >= 300) {
+            connection.disconnect();
+            throw new IOException("HTTP " + status + " - " + address);
+        }
+
+        String finalUrl = connection.getURL().toString();
+        String contentType = connection.getContentType();
+
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+
+        try (InputStream in = connection.getInputStream()) {
+            byte[] data = new byte[64 * 1024];
+            int count;
+
+            while ((count = in.read(data)) != -1) {
+                if (!running.get()) {
+                    throw new InterruptedException();
+                }
+                buffer.write(data, 0, count);
+            }
+        } finally {
+            connection.disconnect();
+        }
+
+        return new Response(
+                finalUrl, buffer.toByteArray(), contentType
+        );
+    }
+
+    private void writeLocalManifest() throws IOException {
+        List<Long> keys = new ArrayList<>(completed.keySet());
+        Collections.sort(keys);
+
+        File manifest = new File(directory, "live.m3u8");
+        File temp = new File(directory, "live.m3u8.part");
+
+        StringBuilder output = new StringBuilder();
+        output.append("#EXTM3U\n");
+        output.append("#EXT-X-VERSION:3\n");
+        output.append("#EXT-X-TARGETDURATION:30\n");
+        output.append("#EXT-X-MEDIA-SEQUENCE:")
+                .append(keys.isEmpty() ? 0 : keys.get(0))
+                .append("\n");
+
+        for (Long key : keys) {
+            Segment segment = completed.get(key);
+            if (segment == null) continue;
+
+            output.append("#EXTINF:")
+                    .append(segment.duration)
+                    .append(",\n");
+
+            output.append("/seg/")
+                    .append(key)
+                    .append(".ts\n");
+        }
+
+        if (ended) output.append("#EXT-X-ENDLIST\n");
+
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(output.toString().getBytes(
+                    StandardCharsets.UTF_8
+            ));
+            out.flush();
+        }
+
+        if (manifest.exists()) manifest.delete();
+        if (!temp.renameTo(manifest)) {
+            copyFile(temp, manifest);
+            temp.delete();
+        }
+    }
+
+    private void startLocalServer() throws IOException {
+        serverSocket = new ServerSocket(0);
+        serverSocket.setReuseAddress(true);
+
+        localUrl = "http://127.0.0.1:"
+                + serverSocket.getLocalPort()
+                + "/live.m3u8";
+
+        serverThreads = Executors.newCachedThreadPool();
+
+        Thread server = new Thread(() -> {
+            while (running.get()) {
+                try {
+                    Socket socket = serverSocket.accept();
+                    serverThreads.execute(() -> handleClient(socket));
+                } catch (Exception e) {
+                    if (running.get()) {
+                        message("Yerel sunucu: " + e.getMessage());
+                    }
+                }
+            }
+        }, "HLS-Local-Server");
+
+        server.setDaemon(true);
+        server.start();
+    }
+
+    private void handleClient(Socket socket) {
+        try (Socket client = socket) {
+            client.setSoTimeout(10000);
+
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(
+                            client.getInputStream(),
+                            StandardCharsets.US_ASCII
+                    )
+            );
+
+            String requestLine = reader.readLine();
+            if (requestLine == null) return;
+
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) return;
+
+            String path = parts[1];
+
+            String line;
+            while ((line = reader.readLine()) != null &&
+                    !line.isEmpty()) {
+            }
+
+            if (path.equals("/live.m3u8")) {
+                File file = new File(directory, "live.m3u8");
+                if (!file.exists()) {
+                    sendError(client, 404);
+                    return;
+                }
+
+                sendFile(client, file, "application/vnd.apple.mpegurl");
+                return;
+            }
+
+            if (path.startsWith("/seg/") && path.endsWith(".ts")) {
+                String name = path.substring("/seg/".length());
+                File file = new File(directory, "seg_" + name);
+
+                if (!file.exists()) {
+                    sendError(client, 404);
+                    return;
+                }
+
+                sendFile(client, file, "video/mp2t");
+                return;
+            }
+
+            sendError(client, 404);
+
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void sendFile(
+            Socket socket, File file, String contentType
+    ) throws IOException {
+
+        long length = file.length();
+
+        OutputStream out = socket.getOutputStream();
+
+        String header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: " + contentType + "\r\n" +
+                "Content-Length: " + length + "\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Connection: close\r\n\r\n";
+
+        out.write(header.getBytes(StandardCharsets.US_ASCII));
+
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+
+            while ((count = in.read(buffer)) != -1) {
+                out.write(buffer, 0, count);
+            }
+        }
+
+        out.flush();
+    }
+
+    private void sendError(Socket socket, int code) throws IOException {
+        OutputStream out = socket.getOutputStream();
+
+        String body = "Not Found";
+        String header =
+                "HTTP/1.1 " + code + " Not Found\r\n" +
+                "Content-Type: text/plain\r\n" +
+                "Content-Length: " + body.length() + "\r\n" +
+                "Connection: close\r\n\r\n";
+
+        out.write(header.getBytes(StandardCharsets.US_ASCII));
+        out.write(body.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    private void cleanOldQueueFiles() {
+        File[] files = directory.listFiles();
+        if (files == null) return;
+
+        for (File file : files) {
+            String name = file.getName();
+
+            if (name.equals("live.m3u8") ||
+                    name.equals("live.m3u8.part") ||
+                    name.matches("seg_.*\\.ts") ||
+                    name.matches("seg_.*\\.part")) {
+                file.delete();
+            }
+        }
+    }
+
+    public void stopAndClean() {
+        if (!running.compareAndSet(true, false)) {
+            cleanOldQueueFiles();
+            return;
+        }
+
+        if (worker != null) worker.interrupt();
+
+        try {
+            if (serverSocket != null) serverSocket.close();
+        } catch (Exception ignored) {
+        }
+
+        if (serverThreads != null) {
+            serverThreads.shutdownNow();
+        }
+
+        cleanOldQueueFiles();
+
+        downloaded.clear();
+        completed.clear();
+
+        message("Yayın durduruldu; TS ve manifest temizlendi.");
+    }
+
+    private void copyFile(File source, File target)
+            throws IOException {
+        try (InputStream in = new FileInputStream(source);
+             OutputStream out = new FileOutputStream(target)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+
+            while ((count = in.read(buffer)) != -1) {
+                out.write(buffer, 0, count);
+            }
+        }
+    }
+
+    private void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void message(String text) {
+        try {
+            if (listener != null) listener.message(text);
+        } catch (Exception ignored) {
+        }
+    }
+}

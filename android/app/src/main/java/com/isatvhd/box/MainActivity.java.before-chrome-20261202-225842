@@ -1,0 +1,498 @@
+package com.isatvhd.box;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.net.Uri;
+import android.graphics.Color;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.*;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import org.videolan.libvlc.LibVLC;
+import org.videolan.libvlc.Media;
+import org.videolan.libvlc.MediaPlayer;
+import org.videolan.libvlc.util.VLCVideoLayout;
+
+import java.net.*;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class MainActivity extends Activity {
+
+    LinearLayout root, channels;
+    EditText serverField, userField, passField;
+    TextView status;
+    VLCVideoLayout video;
+
+    LibVLC vlc;
+    MediaPlayer player;
+    HlsQueue queue;
+
+    String server = "";
+    String username = "";
+    String password = "";
+    String currentChannel = "";
+
+    boolean playing = false;
+    boolean vlcStarted = false;
+    boolean viewsAttached = false;
+
+    final AtomicBoolean readyHandled = new AtomicBoolean(false);
+
+    int dp(float value) {
+        return (int)(value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    TextView label(String text, int size) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(size);
+        t.setPadding(dp(10), dp(8), dp(10), dp(8));
+        return t;
+    }
+
+    EditText input(String hint, boolean secret) {
+        EditText e = new EditText(this);
+        e.setSingleLine(true);
+        e.setHint(hint);
+        e.setTextColor(Color.WHITE);
+        e.setHintTextColor(0xffaaaaaa);
+        e.setPadding(dp(12), dp(5), dp(12), dp(5));
+        e.setBackgroundColor(0xff263640);
+        if (secret) e.setInputType(129);
+        return e;
+    }
+
+    Button button(String text, Runnable action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+
+        buildUI();
+
+        try {
+            ArrayList<String> options = new ArrayList<>();
+            options.add("--no-drop-late-frames");
+            options.add("--no-skip-frames");
+            options.add("--network-caching=1000");
+
+            vlc = new LibVLC(this, options);
+            player = new MediaPlayer(vlc);
+
+            player.setEventListener(event -> {
+                runOnUiThread(() -> {
+                    if (!playing) return;
+
+                    switch (event.type) {
+                        case MediaPlayer.Event.Opening:
+                            status.setText("VLC: Yayın açılıyor...");
+                            break;
+
+                        case MediaPlayer.Event.Buffering:
+                            status.setText("VLC: Görüntü tamponlanıyor...");
+                            break;
+
+                        case MediaPlayer.Event.Playing:
+                            status.setText("OYNATILIYOR: " + currentChannel);
+                            break;
+
+                        case MediaPlayer.Event.EncounteredError:
+                            status.setText("VLC hata verdi. Yayın verisi kontrol edilmeli.");
+                            android.util.Log.e("ISATVHD_VLC", "VLC EncounteredError");
+                            break;
+
+                        case MediaPlayer.Event.Stopped:
+                            if (playing) {
+                                status.setText("VLC durdu. Queue kontrol ediliyor.");
+                            }
+                            break;
+                    }
+                });
+            });
+
+            status.setText("VLC hazır. Xtream bilgilerini gir.");
+
+        } catch (Exception e) {
+            android.util.Log.e("ISATVHD_VLC", "VLC INIT FAILURE", e);
+            status.setText("VLC başlatılamadı:\n" +
+                android.util.Log.getStackTraceString(e));
+        }
+    }
+
+    void buildUI() {
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xff101820);
+        root.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        TextView title = label("isatvhd box", 24);
+        title.setGravity(Gravity.CENTER);
+        root.addView(title);
+
+        serverField = input("Sunucu: http://adres:port", false);
+        userField = input("Xtream kullanıcı adı", false);
+        passField = input("Xtream şifre", true);
+
+        root.addView(serverField);
+        root.addView(userField);
+        root.addView(passField);
+        root.addView(button("XTREAM GİRİŞ", this::login));
+
+        status = label("Sunucu bilgilerini girip giriş yap.", 14);
+        root.addView(status);
+
+        video = new VLCVideoLayout(this);
+        video.setBackgroundColor(Color.BLACK);
+        video.setVisibility(View.GONE);
+        video.setMinimumHeight(dp(230));
+
+        LinearLayout.LayoutParams videoParams =
+            new LinearLayout.LayoutParams(-1, dp(230));
+
+        root.addView(video, videoParams);
+
+        root.addView(button("YAYINDAN ÇIK", this::stopPlayback));
+
+        ScrollView scroll = new ScrollView(this);
+        channels = new LinearLayout(this);
+        channels.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(channels);
+
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        setContentView(root);
+    }
+
+    String enc(String value) throws Exception {
+        return URLEncoder.encode(
+            value.replace('\u00A0', ' ').trim(),
+            "UTF-8"
+        );
+    }
+
+    String request(String address) throws Exception {
+        String current = address.trim();
+        Set<String> visited = new HashSet<>();
+
+        while (true) {
+            if (!visited.add(current)) {
+                throw new IOException("HTTP yönlendirme döngüsü");
+            }
+
+            HttpURLConnection c =
+                (HttpURLConnection)new URL(current).openConnection();
+
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 isatvhd-box");
+
+            int code = c.getResponseCode();
+
+            if (code == 301 || code == 302 || code == 303 ||
+                code == 307 || code == 308) {
+
+                String location = c.getHeaderField("Location");
+                c.disconnect();
+
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("HTTP yönlendirme adresi bulunamadı");
+                }
+
+                current = new URL(
+                    new URL(current), location.trim()
+                ).toString();
+
+                continue;
+            }
+
+            if (code < 200 || code >= 300) {
+                c.disconnect();
+                throw new IOException("HTTP " + code);
+            }
+
+            try (InputStream in = c.getInputStream();
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+                byte[] buffer = new byte[16384];
+                int count;
+
+                while ((count = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, count);
+                }
+
+                return out.toString("UTF-8");
+
+            } finally {
+                c.disconnect();
+            }
+        }
+    }
+
+    void login() {
+        server = serverField.getText().toString()
+            .replace('\u00A0', ' ').trim();
+
+        username = userField.getText().toString()
+            .replace('\u00A0', ' ').trim();
+
+        password = passField.getText().toString()
+            .replace('\u00A0', ' ').trim();
+
+        while (server.endsWith("/")) {
+            server = server.substring(0, server.length() - 1);
+        }
+
+        if (server.isEmpty() || username.isEmpty() || password.isEmpty()) {
+            status.setText("Sunucu, kullanıcı adı ve şifre gerekli.");
+            return;
+        }
+
+        status.setText("Xtream bağlantısı kontrol ediliyor...");
+        channels.removeAllViews();
+
+        new Thread(() -> {
+            try {
+                String api = server + "/player_api.php?username=" +
+                    enc(username) + "&password=" + enc(password) +
+                    "&action=get_live_streams";
+
+                JSONArray arr = new JSONArray(request(api));
+
+                runOnUiThread(() -> {
+                    channels.removeAllViews();
+                    status.setText("Bağlandı. Kanal sayısı: " + arr.length());
+
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null) continue;
+
+                        String id = item.optString("stream_id", "");
+                        String name = item.optString("name", "Kanal " + id);
+                        String category = item.optString("category_name", "");
+
+                        if (id.isEmpty()) continue;
+
+                        Button b = button(
+                            (category.isEmpty() ? "" : category + " • ") + name,
+                            () -> playChannel(id, name)
+                        );
+
+                        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                        channels.addView(b);
+                    }
+                });
+
+            } catch (Exception e) {
+                runOnUiThread(() ->
+                    status.setText("Xtream giriş hatası: " + e.getMessage())
+                );
+            }
+        }).start();
+    }
+
+    void playChannel(String id, String name) {
+        stopPlayback();
+
+        try {
+            String source = server + "/live/" +
+                enc(username) + "/" + enc(password) + "/" + id + ".m3u8";
+
+            currentChannel = name;
+            playing = true;
+            vlcStarted = false;
+            readyHandled.set(false);
+
+            video.setVisibility(View.VISIBLE);
+            video.setAlpha(1f);
+            video.requestLayout();
+
+            status.setText("HLS Queue başlatılıyor: " + name);
+
+            File dir = new File(getCacheDir(), "hls-queue");
+
+            queue = new HlsQueue(source, dir, new HlsQueue.Listener() {
+
+                @Override
+                public void ready(String localUrl) {
+                    if (!readyHandled.compareAndSet(false, true)) return;
+
+                    runOnUiThread(() -> attachVideoAndPlay(localUrl, name));
+                }
+
+                @Override
+                public void message(String msg) {
+                    runOnUiThread(() -> {
+                        if (!playing) return;
+
+                        if (vlcStarted && msg.startsWith("Queue hatası:")) {
+                            status.setText(
+                                "Queue uyarısı; VLC açık. " +
+                                msg.substring("Queue hatası:".length())
+                            );
+                        } else if (!vlcStarted) {
+                            status.setText(msg);
+                        }
+                    });
+                }
+            });
+
+            queue.start();
+
+        } catch (Exception e) {
+            playing = false;
+            status.setText("Yayın başlatılamadı: " + e.getMessage());
+        }
+    }
+
+    void attachVideoAndPlay(String localUrl, String name) {
+        if (!playing || player == null || vlc == null) return;
+
+        video.setVisibility(View.VISIBLE);
+        video.requestLayout();
+
+        video.post(() -> {
+            if (!playing || player == null) return;
+
+            try {
+                status.setText("VLC görüntü yüzeyi bağlanıyor...");
+
+                if (viewsAttached) {
+                    player.detachViews();
+                    viewsAttached = false;
+                }
+
+                player.attachViews(video, null, false, false);
+                viewsAttached = true;
+
+                video.requestLayout();
+
+                video.postDelayed(() -> {
+                    if (!playing || player == null) return;
+                    startVlc(localUrl, name);
+                }, 300);
+
+            } catch (Exception e) {
+                android.util.Log.e("ISATVHD_VLC", "VIDEO SURFACE ATTACH ERROR", e);
+                status.setText("Görüntü yüzeyi hatası:\n" +
+                    android.util.Log.getStackTraceString(e));
+            }
+        });
+    }
+
+    void startVlc(String url, String name) {
+        if (!playing || player == null || vlc == null || vlcStarted) return;
+
+        try {
+            File manifest = new File(
+                getCacheDir(),
+                "hls-queue/live.m3u8"
+            );
+
+            if (!manifest.exists() || manifest.length() == 0) {
+                status.setText("Yerel HLS manifesti hazır değil.");
+                return;
+            }
+
+            Media media = new Media(vlc, Uri.parse(url));
+
+            media.setHWDecoderEnabled(false, false);
+            media.addOption(":avcodec-hw=none");
+            media.addOption(":network-caching=1000");
+            media.addOption(":live-caching=1000");
+            media.addOption(":http-reconnect");
+
+            player.stop();
+            player.setMedia(media);
+            media.release();
+
+            vlcStarted = true;
+            player.play();
+
+            status.setText("VLC açılıyor: " + name);
+
+        } catch (Exception e) {
+            vlcStarted = false;
+            android.util.Log.e("ISATVHD_VLC", "VLC START FAILURE", e);
+            status.setText("VLC başlatma hatası:\n" +
+                android.util.Log.getStackTraceString(e));
+        }
+    }
+
+    void stopPlayback() {
+        playing = false;
+        vlcStarted = false;
+        readyHandled.set(false);
+
+        if (player != null) {
+            try {
+                player.stop();
+            } catch (Exception ignored) {}
+
+            if (viewsAttached) {
+                try {
+                    player.detachViews();
+                } catch (Exception ignored) {}
+                viewsAttached = false;
+            }
+        }
+
+        if (queue != null) {
+            try {
+                queue.stopAndClean();
+            } catch (Exception ignored) {}
+            queue = null;
+        }
+
+        if (video != null) {
+            video.setVisibility(View.GONE);
+        }
+
+        if (status != null) {
+            status.setText("Yayın kapatıldı.");
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (playing) {
+            stopPlayback();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopPlayback();
+
+        if (player != null) {
+            try {
+                player.setEventListener(null);
+                player.release();
+            } catch (Exception ignored) {}
+            player = null;
+        }
+
+        if (vlc != null) {
+            try {
+                vlc.release();
+            } catch (Exception ignored) {}
+            vlc = null;
+        }
+
+        super.onDestroy();
+    }
+}
